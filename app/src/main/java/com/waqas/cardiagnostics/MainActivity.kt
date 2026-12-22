@@ -12,6 +12,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -19,11 +20,15 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -35,7 +40,10 @@ import com.waqas.cardiagnostics.diag.DtcDatabase
 import com.waqas.cardiagnostics.model.Measurement
 import com.waqas.cardiagnostics.model.ScanResult
 import com.waqas.cardiagnostics.model.Severity
+import com.waqas.cardiagnostics.obd.BluetoothTransport
+import com.waqas.cardiagnostics.obd.ConnectionType
 import com.waqas.cardiagnostics.obd.Elm327Client
+import com.waqas.cardiagnostics.obd.WifiTransport
 import java.util.concurrent.Executors
 
 /**
@@ -49,6 +57,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private var client: Elm327Client? = null
+    private var connectionType = ConnectionType.BLUETOOTH
     private var demoMode = false
     private val demo = DemoSource()
     private var livePolling = false
@@ -60,13 +69,26 @@ class MainActivity : Activity() {
     private lateinit var faultsView: TextView
     private lateinit var findingsView: TextView
     private lateinit var liveButton: Button
-    private lateinit var demoButton: Button
+    private lateinit var connectionGroup: RadioGroup
+    private lateinit var wifiFields: LinearLayout
+    private lateinit var wifiHostInput: EditText
+    private lateinit var wifiPortInput: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = SessionStore(this)
+        loadConnectionSettings()
         setContentView(buildUi())
-        setStatus("غير متصل. اقترن بوحدة ELM327 من إعدادات البلوتوث ثم اضغط «اتصال»، أو جرّب «الوضع التجريبي».")
+        applyConnectionSettingsToUi()
+        setStatus(
+            "غير متصل. اختر وسيلة الاتصال: بلوتوث بعد الاقتران بالوحدة، أو واي فاي بعد الانضمام " +
+                "لشبكة الوحدة، أو الوضع التجريبي دون سيارة، ثم اضغط «اتصال»."
+        )
+    }
+
+    override fun onPause() {
+        saveConnectionSettings()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -74,6 +96,55 @@ class MainActivity : Activity() {
         io.execute { client?.close() }
         io.shutdown()
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------- Connection prefs
+
+    private fun loadConnectionSettings() {
+        val prefs = getSharedPreferences(PREFS_CONNECTION, Context.MODE_PRIVATE)
+        connectionType = try {
+            ConnectionType.valueOf(
+                prefs.getString(KEY_CONNECTION_TYPE, ConnectionType.BLUETOOTH.name)
+                    ?: ConnectionType.BLUETOOTH.name
+            )
+        } catch (_: IllegalArgumentException) {
+            ConnectionType.BLUETOOTH
+        }
+    }
+
+    private fun savedWifiHost(): String =
+        getSharedPreferences(PREFS_CONNECTION, Context.MODE_PRIVATE)
+            .getString(KEY_WIFI_HOST, WifiTransport.DEFAULT_HOST)
+            ?: WifiTransport.DEFAULT_HOST
+
+    private fun savedWifiPort(): Int =
+        getSharedPreferences(PREFS_CONNECTION, Context.MODE_PRIVATE)
+            .getInt(KEY_WIFI_PORT, WifiTransport.DEFAULT_PORT)
+
+    private fun saveConnectionSettings() {
+        if (!::wifiHostInput.isInitialized) return
+        val port = wifiPortInput.text.toString().trim().toIntOrNull()
+        getSharedPreferences(PREFS_CONNECTION, Context.MODE_PRIVATE).edit()
+            .putString(KEY_CONNECTION_TYPE, connectionType.name)
+            .putString(KEY_WIFI_HOST, wifiHostInput.text.toString().trim())
+            .apply {
+                if (port != null && port in 1..65535) putInt(KEY_WIFI_PORT, port)
+            }
+            .apply()
+    }
+
+    private fun applyConnectionSettingsToUi() {
+        wifiHostInput.setText(savedWifiHost())
+        wifiPortInput.setText(savedWifiPort().toString())
+        connectionGroup.check(
+            when (connectionType) {
+                ConnectionType.BLUETOOTH -> ID_RADIO_BLUETOOTH
+                ConnectionType.WIFI -> ID_RADIO_WIFI
+                ConnectionType.DEMO -> ID_RADIO_DEMO
+            }
+        )
+        wifiFields.visibility =
+            if (connectionType == ConnectionType.WIFI) View.VISIBLE else View.GONE
     }
 
     // ------------------------------------------------------------------ UI
@@ -94,7 +165,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
         })
         root.addView(TextView(this).apply {
-            text = "تشخيص OBD-II عبر ELM327 • أكواد أعطال • بيانات حية • تحليل بالمقاييس"
+            text = "تشخيص OBD-II عبر ELM327 بلوتوث أو واي فاي • أكواد أعطال • بيانات حية • تحليل بالمقاييس"
             textSize = 13f
             setTextColor(COLOR_MUTED)
             gravity = Gravity.CENTER
@@ -109,13 +180,54 @@ class MainActivity : Activity() {
         }
         root.addView(statusView)
 
+        root.addView(sectionTitle("وسيلة الاتصال"))
+        connectionGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        connectionGroup.addView(connectionRadio(ID_RADIO_BLUETOOTH, "بلوتوث"))
+        connectionGroup.addView(connectionRadio(ID_RADIO_WIFI, "واي فاي"))
+        connectionGroup.addView(connectionRadio(ID_RADIO_DEMO, "تجريبي"))
+        connectionGroup.setOnCheckedChangeListener { _, checkedId ->
+            connectionType = when (checkedId) {
+                ID_RADIO_WIFI -> ConnectionType.WIFI
+                ID_RADIO_DEMO -> ConnectionType.DEMO
+                else -> ConnectionType.BLUETOOTH
+            }
+            wifiFields.visibility =
+                if (connectionType == ConnectionType.WIFI) View.VISIBLE else View.GONE
+            if (connectionType != ConnectionType.DEMO && demoMode) {
+                demoMode = false
+                setStatus("أُوقف الوضع التجريبي. اضغط «اتصال» للاتصال بالوحدة.")
+            }
+            saveConnectionSettings()
+        }
+        root.addView(connectionGroup)
+
+        wifiFields = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        wifiHostInput = wifiInput("عنوان IP", WifiTransport.DEFAULT_HOST, weight = 2f)
+        wifiPortInput = wifiInput("المنفذ", WifiTransport.DEFAULT_PORT.toString(), weight = 1f)
+        wifiFields.addView(wifiHostInput)
+        wifiFields.addView(wifiPortInput)
+        root.addView(wifiFields)
+        root.addView(TextView(this).apply {
+            text = "للواي فاي: انضم أولًا من إعدادات الهاتف إلى شبكة Wi-Fi الخاصة بالوحدة، " +
+                "ثم اتصل. العنوان الافتراضي الشائع 192.168.0.10 والمنفذ 35000، وقد يختلف بحسب الوحدة."
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(6), 0, 0)
+        })
+
         val buttons = GridLayout(this).apply {
             columnCount = 2
             setPadding(0, dp(12), 0, dp(4))
         }
-        buttons.addView(actionButton("اتصال بـ ELM327") { onConnectClicked() })
-        demoButton = actionButton("الوضع التجريبي") { toggleDemo() }
-        buttons.addView(demoButton)
+        buttons.addView(actionButton("اتصال") { onConnectClicked() })
+        buttons.addView(actionButton("قطع الاتصال") { disconnect() })
         buttons.addView(actionButton("فحص شامل الآن") { runScan() })
         liveButton = actionButton("بدء البيانات الحية") { toggleLive() }
         buttons.addView(liveButton)
@@ -166,6 +278,35 @@ class MainActivity : Activity() {
             }
             layoutParams = params
             setOnClickListener { onClick() }
+        }
+
+    private fun connectionRadio(id: Int, label: String): RadioButton =
+        RadioButton(this).apply {
+            this.id = id
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            buttonTintList = ColorStateList.valueOf(COLOR_ACCENT)
+            layoutParams = RadioGroup.LayoutParams(
+                RadioGroup.LayoutParams.WRAP_CONTENT,
+                RadioGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(8), 0, dp(8), 0) }
+        }
+
+    private fun wifiInput(hint: String, initial: String, weight: Float): EditText =
+        EditText(this).apply {
+            this.hint = hint
+            setText(initial)
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setHintTextColor(COLOR_MUTED)
+            background = rounded(COLOR_CARD, dp(12))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            gravity = Gravity.CENTER
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+                .apply { setMargins(dp(4), 0, dp(4), 0) }
         }
 
     private fun sectionTitle(text: String): TextView = TextView(this).apply {
@@ -238,6 +379,56 @@ class MainActivity : Activity() {
         handler.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
     }
 
+    // ------------------------------------------------------------- Connect
+
+    private fun onConnectClicked() {
+        saveConnectionSettings()
+        when (connectionType) {
+            ConnectionType.BLUETOOTH -> onBluetoothConnectClicked()
+            ConnectionType.WIFI -> connectWifi()
+            ConnectionType.DEMO -> activateDemo()
+        }
+    }
+
+    private fun disconnect() {
+        livePolling = false
+        liveButton.text = "بدء البيانات الحية"
+        demoMode = false
+        val old = client
+        client = null
+        io.execute { old?.close() }
+        setStatus("قُطع الاتصال. اختر وسيلة واضغط «اتصال» عند الحاجة.")
+    }
+
+    private fun connectWifi() {
+        val host = wifiHostInput.text.toString().trim()
+        val port = wifiPortInput.text.toString().trim().toIntOrNull()
+        if (host.isEmpty()) {
+            toast("أدخل عنوان IP لوحدة ELM327 أولًا.")
+            return
+        }
+        if (port == null || port !in 1..65535) {
+            toast("أدخل منفذًا صحيحًا بين 1 و65535، والشائع 35000.")
+            return
+        }
+        demoMode = false
+        setStatus("جارٍ الاتصال بالوحدة عبر الواي فاي على $host:$port وتهيئة ELM327…")
+        io.execute {
+            try {
+                val newClient = Elm327Client(WifiTransport(host, port))
+                newClient.connect()
+                client?.close()
+                client = newClient
+                setStatus("متصل بالوحدة عبر الواي فاي ($host:$port). شغّل إشعال السيارة ثم اضغط «فحص شامل الآن».")
+            } catch (e: Exception) {
+                setStatus(
+                    "فشل اتصال الواي فاي: ${e.message ?: "خطأ غير معروف"} " +
+                        "تأكد أن الهاتف منضم لشبكة الوحدة نفسها، فقد يقطع الهاتف الشبكة لعدم وجود إنترنت فيها."
+                )
+            }
+        }
+    }
+
     // ------------------------------------------------------------ Bluetooth
 
     private fun bluetoothAdapter(): BluetoothAdapter? {
@@ -268,7 +459,7 @@ class MainActivity : Activity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun onConnectClicked() {
+    private fun onBluetoothConnectClicked() {
         if (!ensureBluetoothPermissions()) return
         val adapter = bluetoothAdapter()
         if (adapter == null) {
@@ -302,13 +493,12 @@ class MainActivity : Activity() {
     @SuppressLint("MissingPermission")
     private fun connectTo(device: BluetoothDevice) {
         demoMode = false
-        demoButton.text = "الوضع التجريبي"
         val name = try { device.name } catch (_: SecurityException) { null } ?: device.address
-        setStatus("جارٍ الاتصال بـ $name وتهيئة ELM327…")
+        setStatus("جارٍ الاتصال بـ $name عبر البلوتوث وتهيئة ELM327…")
         io.execute {
             try {
                 bluetoothAdapter()?.cancelDiscovery()
-                val newClient = Elm327Client(device)
+                val newClient = Elm327Client(BluetoothTransport(device))
                 newClient.connect()
                 client?.close()
                 client = newClient
@@ -321,15 +511,10 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- Demo
 
-    private fun toggleDemo() {
-        demoMode = !demoMode
-        demoButton.text = if (demoMode) "إيقاف الوضع التجريبي" else "الوضع التجريبي"
-        if (demoMode) {
-            setStatus("الوضع التجريبي يعمل ببيانات محاكاة وأعطال مزروعة للتجربة دون سيارة.")
-            showGauges(demo.nextMeasurements())
-        } else {
-            setStatus("أُوقف الوضع التجريبي.")
-        }
+    private fun activateDemo() {
+        demoMode = true
+        setStatus("الوضع التجريبي يعمل ببيانات محاكاة وأعطال مزروعة للتجربة دون سيارة. لإيقافه اختر وسيلة أخرى أو اضغط «قطع الاتصال».")
+        showGauges(demo.nextMeasurements())
     }
 
     // ---------------------------------------------------------------- Scan
@@ -357,7 +542,7 @@ class MainActivity : Activity() {
                     val pending = c.readPendingDtcs()
                     val measurements = c.readLiveData()
                     ScanResult(
-                        System.currentTimeMillis(), "وحدة ELM327 عبر البلوتوث",
+                        System.currentTimeMillis(), c.sourceArabic,
                         stored, pending, measurements,
                         DiagnosticEngine.diagnose(measurements, stored, pending)
                     )
@@ -529,7 +714,7 @@ class MainActivity : Activity() {
             .setTitle("حول التطبيق")
             .setMessage(
                 "فحص السيارات المتقدم — الإصدار 1.0.0\n" +
-                    "تطبيق أندرويد لفحص السيارات عبر OBD-II ووحدة ELM327: أكواد أعطال، بيانات حية، " +
+                    "تطبيق أندرويد لفحص السيارات عبر OBD-II ووحدة ELM327 بالبلوتوث أو الواي فاي: أكواد أعطال، بيانات حية، " +
                     "وتشخيص بالقواعد والمقاييس مع قاعدة معرفة عربية تضم ${DtcDatabase.knownCount()} كودًا شائعًا.\n\n" +
                     "© 2026 وقاص عباس جاويش التوم\n" +
                     "جميع الحقوق محفوظة.\n" +
@@ -554,6 +739,13 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_BLUETOOTH = 1001
+        private const val PREFS_CONNECTION = "connection_settings"
+        private const val KEY_CONNECTION_TYPE = "connection_type"
+        private const val KEY_WIFI_HOST = "wifi_host"
+        private const val KEY_WIFI_PORT = "wifi_port"
+        private const val ID_RADIO_BLUETOOTH = 2001
+        private const val ID_RADIO_WIFI = 2002
+        private const val ID_RADIO_DEMO = 2003
         private val COLOR_BG = Color.parseColor("#0B1220")
         private val COLOR_CARD = Color.parseColor("#16233B")
         private val COLOR_BUTTON = Color.parseColor("#1D4ED8")

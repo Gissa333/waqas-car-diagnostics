@@ -1,60 +1,56 @@
 package com.waqas.cardiagnostics.obd
 
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothSocket
 import com.waqas.cardiagnostics.model.Dtc
 import com.waqas.cardiagnostics.model.Measurement
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.util.UUID
 
 /**
- * Bluetooth Classic SPP client for ELM327-compatible OBD-II adapters.
+ * عميل ELM327 لوحدات OBD-II، يعمل فوق أي [ElmTransport]:
+ * Bluetooth Classic SPP أو Wi-Fi TCP، بمنطق أوامر واحد.
  *
- * All calls are blocking and must run on a background thread.
- * The caller is responsible for holding the Bluetooth runtime permissions.
+ * كل الاستدعاءات حاجبة (blocking) ويجب أن تعمل على خيط خلفي.
+ * المستدعي مسؤول عن صلاحيات البلوتوث عند استعماله.
  */
-class Elm327Client(private val device: BluetoothDevice) {
+class Elm327Client(private val transport: ElmTransport) {
 
-    private var socket: BluetoothSocket? = null
-    private var input: InputStream? = null
-    private var output: OutputStream? = null
+    /** توافق خلفي: اتصال بلوتوث مباشر بجهاز مقترن. */
+    constructor(device: BluetoothDevice) : this(BluetoothTransport(device))
 
-    val isConnected: Boolean get() = socket?.isConnected == true
+    val isConnected: Boolean get() = transport.isConnected
 
-    @SuppressLint("MissingPermission")
+    /** وصف عربي لوسيلة الاتصال الحالية يظهر في التقرير. */
+    val sourceArabic: String get() = transport.labelArabic
+
     fun connect() {
-        close()
-        val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
-        // Discovery slows connection attempts; caller cancels it beforehand.
-        s.connect()
-        socket = s
-        input = s.inputStream
-        output = s.outputStream
-        initialize()
+        transport.open()
+        try {
+            initialize()
+        } catch (e: Exception) {
+            transport.close()
+            throw e
+        }
     }
 
-    /** Standard ELM327 initialisation sequence. */
+    /** تسلسل تهيئة ELM327 القياسي. */
     private fun initialize() {
-        sendCommand("ATZ", timeoutMs = 3000)   // reset
-        sendCommand("ATE0")                    // echo off
-        sendCommand("ATL0")                    // linefeeds off
-        sendCommand("ATS0")                    // spaces off
-        sendCommand("ATH0")                    // headers off
-        sendCommand("ATSP0")                   // automatic protocol
+        sendCommand("ATZ", timeoutMs = 3000)   // إعادة ضبط
+        sendCommand("ATE0")                    // إيقاف الصدى
+        sendCommand("ATL0")                    // إيقاف فواصل الأسطر
+        sendCommand("ATS0")                    // إيقاف المسافات
+        sendCommand("ATH0")                    // إيقاف الترويسات
+        sendCommand("ATSP0")                   // بروتوكول تلقائي
     }
 
     /**
-     * Sends one command and reads until the ELM prompt ('>') or timeout.
-     * @throws IOException on transport failure or timeout.
+     * يرسل أمرًا واحدًا ويقرأ حتى علامة ELM ‏('>') أو انتهاء المهلة.
+     * @throws IOException عند فشل النقل أو انتهاء المهلة.
      */
     @Synchronized
     fun sendCommand(command: String, timeoutMs: Long = 2500): String {
-        val out = output ?: throw IOException("غير متصل بوحدة ELM327")
-        val inp = input ?: throw IOException("غير متصل بوحدة ELM327")
-        // Drain any stale bytes before sending.
+        val out = transport.output ?: throw IOException("غير متصل بوحدة ELM327")
+        val inp = transport.input ?: throw IOException("غير متصل بوحدة ELM327")
+        // تصريف أي بايتات قديمة قبل الإرسال.
         try {
             while (inp.available() > 0) inp.read()
         } catch (_: IOException) {
@@ -65,8 +61,8 @@ class Elm327Client(private val device: BluetoothDevice) {
         val deadline = System.currentTimeMillis() + timeoutMs
         val buffer = StringBuilder()
         val chunk = ByteArray(256)
-        // BluetoothSocket has no read timeout, so poll available() until the
-        // ELM prompt arrives or the overall deadline passes.
+        // مقبس البلوتوث لا يدعم مهلة قراءة، فنستطلع available() حتى
+        // تصل علامة ELM أو تنتهي المهلة الكلية؛ يعمل ذلك مع TCP أيضًا.
         while (System.currentTimeMillis() < deadline) {
             val available = inp.available()
             if (available > 0) {
@@ -86,7 +82,7 @@ class Elm327Client(private val device: BluetoothDevice) {
         return response
     }
 
-    /** Reads one Mode 01 live-data PID; null when unsupported by the car. */
+    /** يقرأ مقياسًا حيًا واحدًا (Mode 01)؛ null إن لم تدعمه السيارة. */
     fun readPid(pid: String): Measurement? {
         val raw = try {
             sendCommand("01$pid")
@@ -97,15 +93,15 @@ class Elm327Client(private val device: BluetoothDevice) {
         return ObdParser.parsePid(raw, pid)
     }
 
-    /** Reads all supported live measurements, skipping unsupported PIDs. */
+    /** يقرأ كل المقاييس الحية المدعومة، متخطيًا غير المدعوم. */
     fun readLiveData(): List<Measurement> =
         ObdParser.PIDS.mapNotNull { readPid(it.pid) }
 
-    /** Stored trouble codes (Mode 03). */
+    /** أكواد الأعطال المخزنة (Mode 03). */
     fun readStoredDtcs(): List<Dtc> =
         ObdParser.parseDtcs(sendCommand("03", timeoutMs = 4000), pending = false)
 
-    /** Pending trouble codes (Mode 07). */
+    /** أكواد الأعطال المعلقة (Mode 07). */
     fun readPendingDtcs(): List<Dtc> = try {
         ObdParser.parseDtcs(sendCommand("07", timeoutMs = 4000), pending = true)
     } catch (_: IOException) {
@@ -113,26 +109,14 @@ class Elm327Client(private val device: BluetoothDevice) {
     }
 
     /**
-     * Clears trouble codes and freeze-frame data (Mode 04).
-     * Only ever called after an explicit user confirmation in the UI.
-     * Returns true when the ECU acknowledges with "44".
+     * يمسح أكواد الأعطال وبيانات الإطار المجمد (Mode 04).
+     * لا يُستدعى إلا بعد تأكيد صريح من المستخدم في الواجهة.
+     * يعيد true عندما تؤكد وحدة التحكم بـ "44".
      */
     fun clearDtcs(): Boolean {
         val raw = sendCommand("04", timeoutMs = 4000)
         return ObdParser.cleanHex(raw).contains("44")
     }
 
-    fun close() {
-        try { input?.close() } catch (_: IOException) {}
-        try { output?.close() } catch (_: IOException) {}
-        try { socket?.close() } catch (_: IOException) {}
-        input = null
-        output = null
-        socket = null
-    }
-
-    companion object {
-        /** Standard Serial Port Profile UUID used by ELM327 adapters. */
-        val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-    }
+    fun close() = transport.close()
 }
