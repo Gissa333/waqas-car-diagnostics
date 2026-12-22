@@ -103,7 +103,7 @@ object DiagnosticEngine {
         val totalTrim1 = (ltft1 ?: 0.0) + (stft1 ?: 0.0)
         if (ltft1 != null && ltft1 > 12 && maf != null && rpm != null && rpm > 600 && maf < 4.0) {
             findings += Finding(
-                "خليط فقير مع قراءة هواء منخفضة",
+                "خليط فقير مع قراءة MAF منخفضة",
                 "تصحيح الوقود طويل المدى +${ltft1.toInt()}% مع تدفق هواء ${String.format(Locale.US, "%.1f", maf)} g/s منخفض عند الخمول؛ الاحتمال الأقوى اتساخ حساس MAF أو تسرب فراغ بعد الحساس.",
                 listOf("تنظيف حساس MAF بمنظف مخصص", "اختبار تسرب الفراغ بالدخان", "قياس ضغط الوقود إن استمرت القراءة"),
                 Severity.WARNING, 82
