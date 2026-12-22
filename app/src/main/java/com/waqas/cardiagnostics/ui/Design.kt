@@ -68,10 +68,10 @@ object Design {
 
     enum class ButtonStyle(val start: Int, val end: Int, val glow: Int) {
         PRIMARY(CYAN_DEEP, Color.parseColor("#0284C7"), CYAN),
-        GOLD(GOLD_DEEP, Color.parseColor("#D97706"), GOLD),
-        GREEN(GREEN_DEEP, Color.parseColor("#059669"), GREEN),
-        DANGER(DANGER_DEEP, Color.parseColor("#DC2626"), DANGER),
-        VIOLET(VIOLET_DEEP, Color.parseColor("#7C3AED"), VIOLET),
+        GOLD(GOLD_DEEP, Color.parseColor("#D97706"), Color.parseColor("#F5C451")),
+        GREEN(GREEN_DEEP, Color.parseColor("#059669"), Color.parseColor("#34D399")),
+        DANGER(DANGER_DEEP, Color.parseColor("#DC2626"), Color.parseColor("#F87171")),
+        VIOLET(VIOLET_DEEP, Color.parseColor("#7C3AED"), Color.parseColor("#A78BFA")),
         NEUTRAL(Color.parseColor("#1E3A5F"), Color.parseColor("#16293F"), CYAN)
     }
 
