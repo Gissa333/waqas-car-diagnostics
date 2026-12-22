@@ -65,16 +65,18 @@ class Elm327Client(private val device: BluetoothDevice) {
         val deadline = System.currentTimeMillis() + timeoutMs
         val buffer = StringBuilder()
         val chunk = ByteArray(256)
-        socket?.soTimeout = 400
+        // BluetoothSocket has no read timeout, so poll available() until the
+        // ELM prompt arrives or the overall deadline passes.
         while (System.currentTimeMillis() < deadline) {
-            try {
-                val read = inp.read(chunk)
+            val available = inp.available()
+            if (available > 0) {
+                val read = inp.read(chunk, 0, minOf(available, chunk.size))
                 if (read > 0) {
                     buffer.append(String(chunk, 0, read, Charsets.US_ASCII))
                     if (buffer.contains('>')) break
                 }
-            } catch (_: java.net.SocketTimeoutException) {
-                // Keep waiting until the overall deadline.
+            } else {
+                Thread.sleep(25)
             }
         }
         val response = buffer.toString()
